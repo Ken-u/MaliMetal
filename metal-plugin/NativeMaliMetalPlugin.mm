@@ -1325,14 +1325,16 @@ void *memoryThread(void *) {
 
 // The processes other than the render server that get a device of their own (the same runtime on its own connection; the render server's
 // framebuffer choice, telemetry thread and display hand-off do not apply to them): the wallpaper extensions of the lock screen, which draw
-// with Metal and crash without a device (AegirPoster and KaleidoscopePoster in xnu-probe/runs/gpu28).
+// with Metal and crash without a device (AegirPoster and KaleidoscopePoster in xnu-probe/runs/gpu28), and iconservicesagent, which draws the icons
+// of Settings (CoreUI's vector glyphs, through a Core Image context): without a Metal device Core Image falls back to OpenGL ES, which this
+// device has none of, and it ends in CI::GLContext::init with a jump to 0 (xnu-probe/runs/t19; the kernel's sandbox grant lists it too).
 bool clientProcess() {
     // Which of the posters is the one on the lock screen depends on the Data volume (a fresh one picks the collections / photos posters, an older
     // one the Aegir and Kaleidoscope ones), so every poster extension of the system gets a device; the idle ones never ask for it.
     static const char *const names[] = {
         "SpringBoard", "PosterBoard", "WidgetRenderer_D", "AegirPoster", "KaleidoscopePoster", "CollectionsPoster", "PhotosPosterProvider", "MercuryPosterExtension",
         "GradientPosterExtension", "EmojiPosterExtension", "ExtragalacticPoster", "HelloPosterExtension",
-        "PridePosterExtension", "UnityPosterExtension"};
+        "PridePosterExtension", "UnityPosterExtension", "iconservicesagent", "Preferences"};
     for (const char *name : names)
         if (strcmp(getprogname(), name) == 0)
             return true;
