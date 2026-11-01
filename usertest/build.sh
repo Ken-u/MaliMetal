@@ -71,6 +71,13 @@ if [ -f "$PLUGIN_EXE" ]; then
 	MACHOS+=("$PLUGIN_EXE")
 fi
 
+# 音频插件（UniXNU-evb10 的 scripts/build-evb10-audio-hal.py 的产物）的可执行文件同样进 owner trust bundle；没编过就不带（板子的音频插件也就不会被信任）。
+AUDIO_EXE="${AUDIO_EXE:-$DEVICE/out/audio/Evb10Audio.driver/Evb10Audio}"
+if [ -f "$AUDIO_EXE" ]; then
+	"$PY" "$HERE/cdhash.py" "$AUDIO_EXE"
+	MACHOS+=("$AUDIO_EXE")
+fi
+
 "$PY" - "$DRIVER/gpu_files.inc" "${FILES[@]}" <<'EOF'
 import hashlib, sys, zlib
 out, specs = sys.argv[1], sys.argv[2:]
