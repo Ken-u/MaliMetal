@@ -794,6 +794,7 @@ static void waitForResource(id resource);
 @property(nonatomic) NmbBuffer *handle;
 @property(nonatomic) MTLResourceOptions options;
 @property(nonatomic) void *wrapped;
+@property(nonatomic) const void *importSurface;   // the IOSurfaceRef object a surface import's release callback holds a retain of (identity only, not retained here)
 @property(nonatomic,strong) id<MTLHeap> parentHeap;   // the heap that made the buffer, nil otherwise
 @property(nonatomic) NSUInteger heapOffset;
 @end
@@ -858,21 +859,36 @@ static std::mutex gSurfaceImportLock;
 // completion and on memory pressure (native_bridge_metal_trim_surface_imports).
 #include <map>
 #include <tuple>
+// `surface` is retained by the entry itself (CFRetain in holdImport, released through SurfaceReleases outside the lock). Core Animation looks a
+// surface up again for many frames (a new IOSurfaceRef object for the same surface ID), and a hit of the import cache arrives with the newest
+// object, not the one the import's release callback retained: storing that pointer without a retain left the entry pointing at an object that
+// Core Animation freed a frame later, and the next prune read its retain count through freed memory (backboardd died in objc_msgSend with a
+// zeroed isa, or in CFGetRetainCount's CF_IS_OBJC check, from the thread that completes command buffers: 2026-11-05, real3; EVB10 logs have the
+// same exits).
 struct HeldImport {NBBuffer *buffer;IOSurfaceRef surface;};
 // Under gSurfaceImportLock. Never destroyed: a completion thread may still trim it while the process exits.
 static auto &gHeldImports=*new std::map<std::tuple<uint64_t,uint64_t,uint64_t>,HeldImport>;
 static NSUInteger gSurfaceImportsPruned=64;     // the table size at which dead associations are next pruned
-// Drops (into `gone`, released by the caller outside the lock) every held import whose surface only the import still retains, or every
-// one when `all`.
-static void pruneHeldImports(bool all,std::vector<NBBuffer *> &gone) {
+// The entries' own retains of surfaces that left the table, released when the vector goes out of scope: declare it before taking the lock.
+struct SurfaceReleases {
+ std::vector<IOSurfaceRef> surfaces;
+ ~SurfaceReleases() {for(IOSurfaceRef surface:surfaces)CFRelease(surface);}
+};
+// Drops (into `gone` / `released`, released by the caller outside the lock) every held import whose surface nobody else retains, or every
+// one when `all`. What is not "anybody else": the entry's own retain, and the import's (its release callback) when the entry looks at the
+// very object the import retained.
+static void pruneHeldImports(bool all,std::vector<NBBuffer *> &gone,SurfaceReleases &released) {
  for(auto it=gHeldImports.begin();it!=gHeldImports.end();) {
-  if(all || CFGetRetainCount(it->second.surface)<=1){gone.push_back(it->second.buffer);it=gHeldImports.erase(it);}
-  else ++it;
+  const CFIndex own=1+(it->second.surface==(IOSurfaceRef)it->second.buffer.importSurface?1:0);
+  if(all || CFGetRetainCount(it->second.surface)<=own){
+   gone.push_back(it->second.buffer);released.surfaces.push_back(it->second.surface);it=gHeldImports.erase(it);
+  } else ++it;
  }
 }
 static void trimHeldImports(bool all) {
+ SurfaceReleases released;   // declared before the lock and `gone`: its releases come last
  std::vector<NBBuffer *> gone;
- {std::lock_guard<std::mutex> lock(gSurfaceImportLock);pruneHeldImports(all,gone);}
+ {std::lock_guard<std::mutex> lock(gSurfaceImportLock);pruneHeldImports(all,gone,released);}
  gone.clear();   // the imports' last frontend references go here, outside the lock
 }
 extern "C" void native_bridge_metal_trim_surface_imports(void) {trimHeldImports(false);}
@@ -886,24 +902,30 @@ static void watchImportPressure() {
   dispatch_activate(source);
  });
 }
-static void holdImport(uint64_t identity,uint64_t address,uint64_t bytes,NBBuffer *buffer,IOSurfaceRef surface,std::vector<NBBuffer *> &gone) {
- pruneHeldImports(false,gone);
- gHeldImports[{identity,address,bytes}]={buffer,surface};
+static void holdImport(uint64_t identity,uint64_t address,uint64_t bytes,NBBuffer *buffer,IOSurfaceRef surface,std::vector<NBBuffer *> &gone,SurfaceReleases &released) {
+ pruneHeldImports(false,gone,released);
+ HeldImport &entry=gHeldImports[{identity,address,bytes}];
+ if(entry.buffer==buffer && entry.surface==surface)return;
+ if(entry.buffer)gone.push_back(entry.buffer);
+ if(entry.surface)released.surfaces.push_back(entry.surface);
+ entry.buffer=buffer;
+ entry.surface=(IOSurfaceRef)CFRetain(surface);
 }
 static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
  struct Key {uint64_t identity,address,bytes;};
  const Key value={IOSurfaceGetID(surface),(uintptr_t)base,bytes};
  NSValue *key=value.identity?[NSValue valueWithBytes:&value objCType:@encode(Key)]:nil;
  watchImportPressure();
+ SurfaceReleases released;       // declared before `gone` and the lock: its releases come last
  std::vector<NBBuffer *> gone;   // declared before the lock: released after it
  std::lock_guard<std::mutex> lock(gSurfaceImportLock);
  if(!gSurfaceImports)gSurfaceImports=[NSMapTable strongToWeakObjectsMapTable];
  NBBuffer *buffer=key?[gSurfaceImports objectForKey:key]:nil;
- if(buffer){if(key)holdImport(value.identity,value.address,value.bytes,buffer,surface,gone);return buffer;}
+ if(buffer){if(key)holdImport(value.identity,value.address,value.bytes,buffer,surface,gone,released);return buffer;}
  // The surface keeps its CPU mapping (the imported pages) until the import is freed.
  NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,base,bytes,MTLResourceStorageModeShared,releaseSurface,(void *)CFRetain(surface));
  if(!handle){CFRelease(surface);NBLOG(@"native-metal: surface import refused: %@",lastError());return nil;}
- gSurfaceImportsMade++;buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;
+ gSurfaceImportsMade++;buffer=[NBBuffer new];buffer.handle=handle;buffer.options=MTLResourceStorageModeShared;buffer.importSurface=surface;
  if(key) {
   // Associations whose import is gone are pruned whenever the table has doubled since the last pruning; a live one is never evicted.
   if(gSurfaceImports.count>=gSurfaceImportsPruned) {
@@ -912,7 +934,7 @@ static NBBuffer *surfaceBuffer(IOSurfaceRef surface,void *base,size_t bytes) {
    gSurfaceImportsPruned=MAX(gSurfaceImports.count*2,(NSUInteger)64);
   }
   [gSurfaceImports setObject:buffer forKey:key];
-  holdImport(value.identity,value.address,value.bytes,buffer,surface,gone);
+  holdImport(value.identity,value.address,value.bytes,buffer,surface,gone,released);
  }
  return buffer;
 }
