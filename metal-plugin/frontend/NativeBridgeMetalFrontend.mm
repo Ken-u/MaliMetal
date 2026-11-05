@@ -1760,7 +1760,15 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
  @public
  uint32_t _fragmentFormats[16];   // the Metal pixel format of each fragment texture slot, 0 where none is bound (NATIVE_METAL_SKIP_FORMAT)
  BOOL _skipPipeline;              // the render pipeline set now is one NATIVE_METAL_SKIP_PIPELINE leaves out
+ // NATIVE_METAL_WALLPAPER_FIT: what a draw of the wallpaper's quad is fitted from (see fitWallpaperFirst:...).
+ BOOL _fragmentWallpaper[16];     // this fragment texture slot holds a square ".HEIC" two-plane YCbCr image
+ id _vertexBuffer1;               // the buffer bound at vertex index 1 (CoreAnimation's vertices) and its offset
+ NSUInteger _vertexOffset1;
+ double _viewWidth,_viewHeight;   // the viewport set last
+ double _fitX,_fitY,_fitHalfW,_fitHalfH,_fitHalf;   // the last wallpaper quad's centre and half sizes, and the half side it is made
+ BOOL _fitHave;
 }
+- (void)fitWallpaperFirst:(NSUInteger)first count:(NSUInteger)count indices:(const uint8_t *)indices indexSize:(unsigned)indexSize baseVertex:(NSInteger)baseVertex;
 @property(nonatomic) NmbEncoder *handle;
 @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
 @property(nonatomic,strong) NSMutableArray *dumpEntries;   // its NATIVE_METAL_DUMP_CB targets, given its label at endEncoding
@@ -2022,8 +2030,71 @@ static void writeDrawStats() {
  }
  fclose(f);
 }
+// NATIVE_METAL_WALLPAPER_FIT=1 (boot-arg mali-wallpaper-fit=1): the wallpaper's quad is made big enough for its picture to cover the screen.
+// The iPad's default wallpaper (J120.HEIC, 3416 x 3416, two-plane YCbCr) is a disc: black outside the circle through the corners of an iPad's
+// screen, which SpringBoard lays out for a 4:3 screen in portrait (a quad of 1.665 x 1.218 times the portrait screen's width and height, so
+// nearly square) and an iPad's rounded corners hide. On a 16:9 screen that is wider than tall the same layout leaves a black band at each side
+// and black corners (an ellipse of picture). The quad is made the smallest square, about the centre it has, whose inscribed circle (5 % to
+// spare) holds the viewport: the picture is no longer stretched, and the rest of the layout (clock, icons, dock) is SpringBoard's own.
+static bool wallpaperFit() {static const bool on=getenv("NATIVE_METAL_WALLPAPER_FIT")!=nullptr;return on;}
+static bool wallpaperTexture(NBTexture *texture) {
+ const NmbTextureDescriptor d=texture.descriptor;
+ return d.format==500 && d.width==d.height && d.width>=2048 && [texture.label hasSuffix:@".HEIC"];
+}
 @implementation NBEncoder {
  std::unique_ptr<DrawStateNote> _drawNote;
+ std::vector<uint64_t> _fitDone;   // the vertex data (offset in its buffer) already fitted in this encoder
+}
+// CoreAnimation draws the wallpaper as a quad of 6 vertices (or 4 indices' worth) and then its antialiasing fringe, 16 vertices with each edge's
+// outer ring 3 pixels out. A vertex is 48 bytes: the position (x, y, 0, 1) in the render target's pixels, then the texture coordinates and the edge
+// distances, which stay. The fragment function's own copy of the quad is the same bytes of the same buffer.
+- (void)fitWallpaperFirst:(NSUInteger)first count:(NSUInteger)count indices:(const uint8_t *)indices indexSize:(unsigned)indexSize baseVertex:(NSInteger)baseVertex {
+ bool bound=false;for(unsigned i=0;i<16;i++)bound|=_fragmentWallpaper[i];
+ if(!bound || !_vertexBuffer1 || _viewWidth<256 || _viewHeight<256 || !count)return;
+ NBBuffer *buffer=_vertexBuffer1;uint8_t *contents=(uint8_t *)buffer.contents;
+ if(!contents)return;
+ const size_t stride=48;
+ NSUInteger lo=NSUIntegerMax,hi=0;
+ if(indices) {
+  for(NSUInteger j=0;j<count;j++) {
+   uint32_t index=0;memcpy(&index,indices+j*indexSize,indexSize);
+   const NSInteger v=(NSInteger)index+baseVertex;
+   if(v<0 || v>63)return;
+   lo=std::min<NSUInteger>(lo,(NSUInteger)v);hi=std::max<NSUInteger>(hi,(NSUInteger)v);
+  }
+ } else {lo=first;hi=first+count-1;}
+ if(lo>hi || hi>63 || _vertexOffset1+(hi+1)*stride>buffer.length)return;
+ const uint64_t key=_vertexOffset1+lo*stride;
+ for(uint64_t done:_fitDone)if(done==key)return;
+ auto vertex=[&](NSUInteger v){return (float *)(contents+_vertexOffset1+v*stride);};
+ double x0=1e30,x1=-1e30,y0=1e30,y1=-1e30;
+ for(NSUInteger v=lo;v<=hi;v++) {
+  const float *f=vertex(v);
+  if(!std::isfinite(f[0]) || !std::isfinite(f[1]) || fabsf(f[2])>1e-3f || fabsf(f[3]-1.f)>1e-3f)return;   // not a screen quad's vertices
+  x0=std::min<double>(x0,f[0]);x1=std::max<double>(x1,f[0]);y0=std::min<double>(y0,f[1]);y1=std::max<double>(y1,f[1]);
+ }
+ const bool quad=hi-lo+1<=6;
+ if(quad || !_fitHave) {
+  const double inset=quad?0:3;   // a fringe without its quad: the ring is 3 pixels out
+  const double cx=(x0+x1)/2,cy=(y0+y1)/2,hw=(x1-x0)/2-inset,hh=(y1-y0)/2-inset;
+  if(hw<0.15*_viewWidth || hh<0.15*_viewHeight || hw>16384 || hh>16384)return;   // not the wallpaper's: too small to be it
+  const double dx=std::max(cx,_viewWidth-cx),dy=std::max(cy,_viewHeight-cy);
+  _fitX=cx;_fitY=cy;_fitHalfW=hw;_fitHalfH=hh;_fitHalf=1.05*sqrt(dx*dx+dy*dy);_fitHave=YES;
+ }
+ const double sx=_fitHalf/_fitHalfW,sy=_fitHalf/_fitHalfH;
+ for(NSUInteger v=lo;v<=hi;v++) {
+  float *f=vertex(v);
+  f[0]=(float)(_fitX+(f[0]-_fitX)*sx);f[1]=(float)(_fitY+(f[1]-_fitY)*sy);
+ }
+ _fitDone.push_back(key);
+ static std::atomic<unsigned> logged{0};
+ const unsigned n=logged++;
+ if(n<6 || n%500==0) {
+  char text[160];
+  snprintf(text,sizeof text,"wallpaper-fit %u: %u vertices, quad %.1f..%.1f x %.1f..%.1f -> half %.1f about %.1f,%.1f in %.0fx%.0f",n,(unsigned)(hi-lo+1),x0,x1,y0,y1,_fitHalf,_fitX,_fitY,
+           _viewWidth,_viewHeight);
+  forwardConsole(text);
+ }
 }
 - (void)dealloc {if(_handle)nmb_encoder_discard(_handle);}
 // A setter of `kind` at `key` (UINT32_MAX: one not compared) binding `object` with `value`, for the draw-stats tally.
@@ -2113,6 +2184,7 @@ static void writeDrawStats() {
 - (void)buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
  if(buffer && ![(id)buffer isKindOfClass:[NBBuffer class]]){[_commandBuffer refuse:@"foreign buffer"];return;}
  if(buffer)[_commandBuffer.resourceOwners addObject:buffer];
+ if(stage==1 && index==1){_vertexBuffer1=buffer;_vertexOffset1=offset;}
  if(gDrawStats)[self noteState:kDSBuffer key:stage<<8|(uint32_t)index object:(__bridge const void *)buffer value:offset];
  if(dumpMaybe(_commandBuffer))[self dumpBind:buffer?@[buffer,@(offset)]:nil index:index stage:stage];
  ENCODE([self check:nmb_encoder_set_buffer(self->_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"]);
@@ -2129,6 +2201,7 @@ static void writeDrawStats() {
   if(_commandBuffer.dumpTargets.count>before)[_dumpEntries addObject:_commandBuffer.dumpTargets.lastObject];
  }
  if(stage==2 && index<16)_fragmentFormats[index]=texture?(uint32_t)[(NBTexture *)texture descriptor].format:0;
+ if(stage==2 && index<16)_fragmentWallpaper[index]=wallpaperFit() && texture && _fragmentFormats[index]==500 && wallpaperTexture((NBTexture *)texture);
  if(texture)[_commandBuffer.resourceOwners addObject:texture];
  [self dumpBind:texture index:index stage:stage+4];
  if(texture && [(NBTexture *)texture surface])[_commandBuffer.surfaces addObject:texture];
@@ -2163,6 +2236,7 @@ static void writeDrawStats() {
 - (void)updateFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:true];}
 - (void)waitForFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:false];}
 - (void)offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
+ if(stage==1 && index==1)_vertexOffset1=offset;
  id bound=_dumpBound[@(stage<<8|(uint32_t)index)];
  if(gDrawStats)[self noteState:kDSOffset key:stage<<8|(uint32_t)index object:nullptr value:offset];
  if([bound isKindOfClass:[NSArray class]])[self dumpBind:@[bound[0],@(offset)] index:index stage:stage];
@@ -2267,6 +2341,7 @@ static void writeDrawStats() {
  ENCODE([self check:nmb_render_set_depth_stencil(self.handle,state?[(NBDepthStencil *)state handle]:nullptr) what:"setDepthStencilState"]);
 }
 - (void)setViewport:(MTLViewport)v {
+ _viewWidth=v.width;_viewHeight=v.height;
  const std::array<double,6> values={v.originX,v.originY,v.width,v.height,v.znear,v.zfar};
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1))dumpLine(self.commandBuffer,[NSString stringWithFormat:@"pass %u viewport %g,%g %gx%g depth %g..%g",self.commandBuffer.dumpPasses,
                                                  v.originX,v.originY,v.width,v.height,v.znear,v.zfar]);
@@ -2339,6 +2414,7 @@ static void writeDrawStats() {
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
  if([self skipDraw])return;
  gDraws++;self.commandBuffer->encodedWork.draws++;if(gDrawStats)[self noteDraw];
+ if(wallpaperFit())[self fitWallpaperFirst:s count:n indices:nullptr indexSize:0 baseVertex:0];
  if(dumpMaybe(self.commandBuffer))[self dumpDraw:[NSString stringWithFormat:@"prim %lu start %lu count %lu instances %lu base %lu",(unsigned long)t,(unsigned long)s,(unsigned long)n,
                  (unsigned long)i,(unsigned long)b]];
  ENCODE([self check:nmb_render_draw(self.handle,t,(uint32_t)s,(uint32_t)n,(uint32_t)i,(uint32_t)b) what:"drawPrimitives"]);
@@ -2355,6 +2431,8 @@ static void writeDrawStats() {
  [self.commandBuffer.resourceOwners addObject:b];
  if([self skipDraw])return;
  gDraws++;self.commandBuffer->encodedWork.draws++;if(gDrawStats)[self noteDraw];
+ if(wallpaperFit() && b.contents && o+n*(k==MTLIndexTypeUInt16?2:4)<=b.length)
+  [self fitWallpaperFirst:0 count:n indices:(const uint8_t *)b.contents+o indexSize:k==MTLIndexTypeUInt16?2:4 baseVertex:v];
  if(dumpMaybe(self.commandBuffer) && dumpShown(self.dumpDraws+1)) {
   const uint8_t *indices=(const uint8_t *)b.contents;const unsigned size=k==MTLIndexTypeUInt16?2:4;
   NSMutableString *first=[NSMutableString string];

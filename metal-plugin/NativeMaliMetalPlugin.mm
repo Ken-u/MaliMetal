@@ -686,6 +686,11 @@ void startDumpFromBootArgs() {
         setenv("NATIVE_METAL_SKIP_PIPELINE", value, 1);
     if (bootArgValue("mali-list-pipelines", value, sizeof value))
         setenv("NATIVE_METAL_LIST_PIPELINES", "1", 1);
+    // mali-wallpaper-fit=1: the quad CoreAnimation draws the default wallpaper (J120.HEIC, a disc of picture that an iPad's 4:3 layout and rounded corners hide
+    // the edge of) with is made big enough for the picture to cover the screen (NATIVE_METAL_WALLPAPER_FIT). On the 16:9 landscape panel of the Orange Pi 5
+    // that layout leaves a black band at each side and black corners.
+    if (bootArgValue("mali-wallpaper-fit", value, sizeof value))
+        setenv("NATIVE_METAL_WALLPAPER_FIT", "1", 1);
     // mali-trace=print: Mesa's u_trace (MESA_GPU_TRACES) in the render server's driver: a line at the start and the end of every command buffer,
     // render pass (size, formats, tile size), barrier, cache flush and sync wait, each with the GPU's own timestamps. It prints to stdout, which
     // gets the same console stream as standard error below.
