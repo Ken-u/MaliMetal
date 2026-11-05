@@ -93,7 +93,7 @@ Metal → 插件 → PanVK，**每个进程一个独立的 Mali 连接**：
   `evb10-kbt=1`：采样器顺带走内核栈（**默认关**：它和被采线程竞争，gpu52 在 `machine_trace_thread64` 里 data abort 过）。
 - `mali: slow call <进程> sel N: X ms, waited Y ms for the lock`、每 10 s 的 `calls (selector:count total/lock-wait/max)`；`makes buffer N of K KiB`、`closes its connection …`（逐客户端的 BO 账）。
 - 故障：`gpuFaultScan()` 只在 AS 故障状态寄存器非零时报 MMU 故障（`MMU_IRQ_RAWSTAT` 的位 16+as 是命令完成，不是总线错误，曾经把 80 条额度全吃光）；CS `fault`/`fatal` 照报。
-- `STALL group N in slot S …`（`gpuStallScan()`）：有作业 2 秒还没完成的驻留 group，打 CSG/CS 的 req/ack、环 extract/insert、CS 状态、MMU AS 状态，每秒最多扫一次、在任何一次外部调用里。
+- `STALL group N in slot S …`（`gpuStallScan()`）：有作业 2 秒还没完成的驻留 group（2026-11-05 起只报两次扫描之间一个作业都没完成的），打 CSG/CS 的 req/ack、环 extract/insert、CS 状态、MMU AS 状态，每秒最多扫一次、在任何一次外部调用里。
   **用户态 `nap()`（`drm_darwin.c`）是自己在轮询 syncobj**，内核看不到这类等待，所以才要内核自己扫。
 - `mali-skipslot=<掩码>`：不往这些 CSG 槽里放 group（实验用）。
 
@@ -309,7 +309,7 @@ CPLL/2 = 750 MHz）。电压是 UEFI 设的 0.75 V，没有动；厂商的工作
 - **流式提交**：现在整个命令缓冲编码完、重放完才提交，GPU 在 `rep+sub`（约 6 ms）里空等。让 GPU 在重放的同时就开始跑前面的通道，能把重帧的 `commit → 完成` 压回 19.3 ms 以内。m2v 的 `command_buffer/submit.rs` 已有「Metal 的提交批次」的概念，要读懂再动。
 - **重放本身**：A76 上每个绘制约 40–75 µs，偏高；还没有采样器（用户态 `thread_get_state` 采样编码线程的 PC，再用 `nm` 对插件符号，是最便宜的办法）。
 - 去掉那个死的 memoryless 附件 c1（CA 每个 pass 都带着，没人读）；GPU/CPU 调频（需要 PMIC/电压支持）；GPU 完成中断（现在轮询）。
-- `mali: STALL group …`（有作业 ≥ 2 s 没完成）在 48 份旧日志里有 19 份出现，包括 FPK 之前的；环的 extract 落后 insert 一个作业（`cs req 0x511 ack 0x11`：空闲位没应答，像是固件以为队列已空）。时间线里每个命令缓冲提交后 0.7 ms 内都开始了，所以它多半出在空闲后的第一个作业上；原因未查。
+- `mali: STALL group …`（有作业 ≥ 2 s 没完成）在 48 份旧日志里有 19 份出现，包括 FPK 之前的；环的 extract 落后 insert 一个作业（`cs req 0x511 ack 0x11`：空闲位没应答，像是固件以为队列已空）。时间线里每个命令缓冲提交后 0.7 ms 内都开始了，所以它多半出在空闲后的第一个作业上；原因未查。（**2026-11-05 补**：其中一部分是旧扫描把一直在提交的 group 也报了；真正卡死 GPU 的那种是被逐出的 group 用 TERMINATE + START 重起、CS 寄存器清零，下一个作业读地址 0（`0x7cc002c1`）、固件之后不再响应——Orange Pi 5 上已用 SUSPEND/RESUME 修掉并上板验证，EVB10 没跑过；见 `package/Mali/docs/notes.zh-CN.md` 的「CSG 被逐出」。）
 
 ### 5. 新工具、启动参数和坑
 
