@@ -456,3 +456,37 @@ python3 tools/xnu-probe/frame_timeline.py TAG --gesture 4 --before 60 --after 40
 
 表里的 `提交→完成` 和 A55 个数用 `uefi-evb10/tools/xnu-probe/` 里的 `frame_timeline.py` 的 `parse()` 算
 （`mali-timeline=1` 的 `tl` 行：`rep.sub.sch.ca.cb` 里 `ca` 是提交开始时所在的核）；`mali-profile=1` 是 D / E 两个线程的采样器，`prof_report.py` 汇总（编码线程里没有一个热点：panvk 的录制、m2v 的重放、`mach_msg2_trap` 各占一部分，都是平的）。
+
+## Orange Pi 5：锁屏的黑色椭圆是壁纸布局，不是格式或合成问题；backboardd 崩回锁屏是悬空的 IOSurfaceRef（2026-11-05，`板子运行 real3、dump1、dump2、wp1`）
+
+证据 `UniXNU-orangepi5/evidence/device-wallpaper-20261105.txt`。
+
+### 1. 黑色椭圆 [板上]
+
+- 壁纸是 `J120.HEIC`：Metal 格式 500（双平面 YCbCr）、3416×3416，图像本身是一个**圆盘**，圆外是黑的（圆过 iPad Pro 屏幕的四个角）。
+- `mali-dump=1,40 mali-dump-words=64` 抓到的画法（`dump2` cb 9）：draw 1 平涂黑条；draw 2 是 6 个顶点（步长 48 字节：`x y 0 1`、纹理坐标、边缘数据），
+  `x` 61.3 … 1859，`y` -629 … 1709；draw 3 是抗锯齿的外圈（16 顶点、48 个索引，向外 3 像素）。顶点缓冲 1 / 3 和片元缓冲 2 是同一个 262144 字节暂存缓冲的不同偏移。
+- 这个四边形是 1798×2338，中心 (960, 540)：SpringBoard 按 **4:3 竖屏的 iPad** 排壁纸（宽 ×1.665、高 ×1.218，近似正方形），iPad 的圆角屏幕盖住圆外。
+  放在 1920×1080 的**横屏 16:9** 面板上，左右各留 61 像素黑带，上下被盖住的圆盘被拉成椭圆，四角是圆外的黑色。
+- 所以**不是图层格式不支持，也不是合成出错**：着色器写出的就是图像的像素，层按 SpringBoard 要的大小画。EVB10 上也一样（四边形 1784×2320），只是那里没人盯着看。
+- 修法：`mali-wallpaper-fit=1`（`NATIVE_METAL_WALLPAPER_FIT`，`NativeBridgeMetalFrontend.mm` 的 `fitWallpaperFirst`）。片元纹理是正方形双平面 YCbCr、标签以 `.HEIC` 结尾、边长 ≥ 2048 的 draw，
+  其四边形（以及后面的外圈）在 CoreAnimation 自己的顶点缓冲里被改成以原中心为中心、半边长 = 1.05 × 中心到最远角的距离的正方形，内切圆正好罩住视口。图像不再被拉伸。
+  串口行 `mali: user: fe: wallpaper-fit N: 6 vertices, quad 61.3..1858.7 x … -> half 1156.5 about 960.0,540.0 in 1920x1080`（前 6 次和每 500 次打一行）。
+  OPi5 的 `board.toml` 默认带这个参数。`wp1` 里锁屏铺满整个面板，没有椭圆和黑角。
+- 代价和没验证的：正方形是固定的，SpringBoard 对壁纸做的缩放 / 视差动画不跟；主屏和 App 资源库没看（同一张图、同一种 draw，预期一样）；只对横屏板子有意义，所以是开关。
+
+### 2. backboardd 崩溃回锁屏 [板上读到崩溃现场，原因由代码推出，修复后没人长时间用过]
+
+- `real3`（人在动鼠标，96.1 s）：`evb10: exit pid 57 (backboardd) status 0xb signal 11`，`crash … pc 0x19d0cec14 lr 0x1051ef784 esr 0x92000005 far 0x10`：
+  pc 在 libobjc 的消息发送里，读 `isa + 0x10` 且 `isa == 0`，lr 在 Metal 插件的前端里。backboardd 退出后 launchd 重启它，SpringBoard 和各个扩展被杀、重来，就是「崩回锁屏」。
+- 原因：持有导入表（`gHeldImports`）里的条目存了一个**没有 retain 的 `IOSurfaceRef`**。Core Animation 每帧都会重新查一遍同一个 surface ID，得到的是**新的包装对象**，
+  条目里的那个旧包装对象可能已被释放，下一次 prune 对它调 `CFGetRetainCount`（或在导入的释放回调里）就读到释放过的内存。
+- 修复（`MaliMetal` `b1c580f`）：条目自己 retain 一份 `IOSurfaceRef`；只有「导入缓冲保留的是同一个对象」时才把导入自己那一次 retain 算进去；表锁之外再 release。
+- 修复后的运行（`dump1` 309 s、`dump2` 约 1500 s、`wp1`）都没有 `exit pid … (backboardd|SpringBoard)`、`evb10: crash pid` 行，但这些都是**没人动鼠标的空闲锁屏**。
+  触发它的是人长时间用 UI，那种场景还没重做；再崩就用 `uefi-evb10/tools/xnu-probe/symbolize/dsc.py sym --slide <slide> ADDR…` 解 `crash` 行里的地址。
+
+### 3. 工具备忘
+
+- `mali-dump=FIRST,COUNT`、`mali-dump-words=N` 抓某几个命令缓冲的所有 draw；壁纸在 cb 7–12（约 80–125 s）才出现，窗口要开宽（`1,40`）；`mali-dump-match` 没有按 draw 过滤，直接 `rg` 要的行。
+- 一行最多约 180 字符，要看完整的顶点把 `mali-dump-words` 设到 64。
+- 内核命令行 ≤ 1000 字节：OPi5 默认 772 字节，加了 `mali-wallpaper-fit=1` 是 793。
