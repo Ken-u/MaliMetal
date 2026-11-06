@@ -564,17 +564,28 @@ static int syncobj_wait(const uint32_t *handles, const uint64_t *points, unsigne
    }
 }
 
+/* libdrm returns -errno and leaves errno set by the failed ioctl; Mesa tells a timeout from a failure by looking at errno afterwards
+ * (vk_drm_syncobj_wait_many: `err && errno == ETIME` is VK_TIMEOUT, anything else VK_ERROR_UNKNOWN). Without errno a wait that merely ran
+ * out of its slice came back as VK_ERROR_UNKNOWN, and metal2vulkan (command_buffer/completion.rs) takes that for a failed command buffer
+ * instead of waiting another slice. */
+static int syncobj_wait_errno(int ret)
+{
+   if (ret < 0)
+      errno = -ret;
+   return ret;
+}
+
 int drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles, int64_t timeout_nsec, unsigned flags, uint32_t *first_signaled)
 {
    (void)fd;
-   return syncobj_wait(handles, NULL, num_handles, timeout_nsec, flags, first_signaled);
+   return syncobj_wait_errno(syncobj_wait(handles, NULL, num_handles, timeout_nsec, flags, first_signaled));
 }
 
 int drmSyncobjTimelineWait(int fd, uint32_t *handles, uint64_t *points, unsigned num_handles, int64_t timeout_nsec, unsigned flags,
                            uint32_t *first_signaled)
 {
    (void)fd;
-   return syncobj_wait(handles, points, num_handles, timeout_nsec, flags, first_signaled);
+   return syncobj_wait_errno(syncobj_wait(handles, points, num_handles, timeout_nsec, flags, first_signaled));
 }
 
 /* what is not supported: a syncobj as a file descriptor, shared with another process or made from a sync file */
@@ -603,8 +614,11 @@ int drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd)
 
 /* VK_EXT_external_memory_host: BO_CREATE_HOST wires the caller's pages and makes a buffer object of them. The CPU side is the caller's own
  * mapping, so "mapping" such a BO gives the pointer back (and unmapping it must leave the caller's memory alone): the table below says which
- * handles are host BOs. */
-#define MAX_HOST_BOS 4096
+ * handles are host BOs. It is indexed by the kernel's handle, so it must reach as far as Mali's handle table does (Mali.cpp kMaxBoHandles:
+ * the table starts at 4096 and doubles to 16384): with a limit of 4096 here every host BO made once the render server held more than 4096
+ * handles was refused (VK_ERROR_INVALID_EXTERNAL_HANDLE, m2v "HostMemory NotRepresentable"), and an application's no-copy buffers and
+ * IOSurface imports failed with it (black blocks as the application opened). */
+#define MAX_HOST_BOS 16384
 static struct {
    void *ptr;
    size_t size;
@@ -657,7 +671,7 @@ struct mapping {
    uint32_t type;
    int used;
 };
-#define MAX_MAPPINGS 8192
+#define MAX_MAPPINGS 32768   /* one per CPU-mapped BO: the command-stream and descriptor pools are mapped, and a handle table of 16384 can hold that many */
 static struct mapping *g_mappings;
 static unsigned g_nmappings;
 
