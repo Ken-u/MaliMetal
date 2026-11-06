@@ -25,7 +25,7 @@ rm -rf "$OUT"; mkdir -p "$BUNDLE"
 	-Wno-unused-parameter -Wno-unused-variable -Wno-unused-function -Wno-unused-but-set-variable \
 	-I"$HERE/frontend" -I"$DRIVER" -bundle -fuse-ld=lld -B"$A" -Wl,-adhoc_codesign -Wl,-dead_strip \
 	-x objective-c++ "$HERE/NativeMaliMetalPlugin.mm" "$HERE/frontend/NativeBridgeMetalFrontend.mm" -x none "$BRIDGE" \
-	-lobjc -lc++ -framework Foundation -framework Metal -framework IOSurface -o "$BUNDLE/NativeMaliMetal" \
+	-lobjc -lc++ -framework Foundation -framework Metal -framework IOSurface -framework ImageIO -framework CoreGraphics -o "$BUNDLE/NativeMaliMetal" \
 	2> >(grep -v "directory not found" >&2) || { echo "error: 插件编译/链接失败" >&2; exit 1; }
 cp "$ICD" "$BUNDLE/libvulkan_panfrost.dylib"
 "$PY" - "$BUNDLE/Info.plist" <<'PYEOF'

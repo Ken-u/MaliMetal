@@ -12,10 +12,13 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <ImageIO/ImageIO.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <dirent.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -733,10 +736,41 @@ void startDumpFromBootArgs() {
             if (*c == '_')
                 *c = ' ';   // ("pass_2_color_0": a place has blanks)
         setenv("NATIVE_METAL_DUMP_IMAGE", value, 1);
+        if (strstr(value, "sampled"))
+            setenv("NATIVE_METAL_DUMP_SAMPLED", "1", 1);   // (a sampled-texture target implies the sampled dump: the command line is short)
     }
 
     if (bootArgValue("mali-dump-match", value, sizeof value))
         setenv("NATIVE_METAL_DUMP_DRAWS_MATCH", value, 1);
+    if (bootArgValue("mali-dump-map", value, sizeof value))
+        setenv("NATIVE_METAL_DUMP_MAP", "1", 1);
+    if (bootArgValue("mali-dump-size", value, sizeof value)) {
+        setenv("NATIVE_METAL_DUMP_SIZE", value, 1);
+        setenv("NATIVE_METAL_DUMP_ONLY", "1", 1);   // only the images of that size, no log of the passes
+    }
+    if (bootArgValue("mali-dump-time", value, sizeof value)) {
+        for (char *c = value; *c; ++c)
+            if (*c == ',')
+                *c = ':';
+        setenv("NATIVE_METAL_DUMP_TIME", value, 1);   // FROM:TO seconds of uptime
+    }
+    if (bootArgValue("mali-dump-log", value, sizeof value))
+        setenv("NATIVE_METAL_DUMP_LOG", "1", 1);   // with mali-dump-size / mali-dump-only: the passes' and draws' log too
+    if (bootArgValue("mali-dump-drawtex", value, sizeof value)) {
+        // mali-dump-drawtex=N: the first N draws of each pass, each with only its textures and constant bytes (4 words), and the log kept under mali-dump-size
+        setenv("NATIVE_METAL_DUMP_DRAWS_TEX", "1", 1);
+        setenv("NATIVE_METAL_DUMP_LOG", "1", 1);
+        setenv("NATIVE_METAL_DUMP_WORDS", "4", 1);
+        char draws[32];
+        snprintf(draws, sizeof draws, "1:%d", atoi(value) > 0 ? atoi(value) : 6);
+        setenv("NATIVE_METAL_DUMP_DRAWS", draws, 1);
+    }
+    if (bootArgValue("mali-dump-minw", value, sizeof value))
+        setenv("NATIVE_METAL_DUMP_MINW", value, 1);   // only textures at least that wide
+    if (bootArgValue("mali-dump-only", value, sizeof value))
+        setenv("NATIVE_METAL_DUMP_ONLY", "1", 1);
+    if (bootArgValue("mali-dump-sampled", value, sizeof value))
+        setenv("NATIVE_METAL_DUMP_SAMPLED", "1", 1);   // the fragment textures of that size (mali-dump-size), as the draw sampled them
     if (bootArgValue("mali-dump-words", value, sizeof value))
         setenv("NATIVE_METAL_DUMP_WORDS", value, 1);
     FILE *console = funopen(nullptr, nullptr, consoleWrite, nullptr, nullptr);
@@ -1315,6 +1349,299 @@ void logMemory(const char *when) {
     }
 }
 
+// What a snapshot PNG shows: its size, its mean luma and, for its first 24 rows of 10 (the picture shrunk to 192 x 108), '.' for a black row and '9'..'0' by brightness.
+void pngDescribe(const char *path) {
+    @autoreleasepool {
+        const size_t length = strlen(path);
+        const char *name = length > 60 ? path + length - 60 : path;
+        NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+        CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)url, nullptr);
+        if (!source) {
+            mlog("png %s: no source", name);
+            return;
+        }
+        CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, nullptr);
+        if (!image) {
+            mlog("png %s: no image (status %d)", name, (int)CGImageSourceGetStatus(source));
+            CFRelease(source);
+            return;
+        }
+        const size_t cw = 192, ch = 108;
+        std::vector<uint8_t> px(cw * ch * 4, 0);
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGContextRef context = CGBitmapContextCreate(px.data(), cw, ch, 8, cw * 4, space, (uint32_t)kCGImageAlphaPremultipliedFirst | (uint32_t)kCGBitmapByteOrder32Little);
+        double total = 0;
+        char rows[40] = {};
+        if (context) {
+            CGContextSetInterpolationQuality(context, kCGInterpolationMedium);
+            CGContextDrawImage(context, CGRectMake(0, 0, cw, ch), image);
+            for (size_t y = 0; y < ch; ++y) {
+                double row = 0;
+                for (size_t x = 0; x < cw; ++x) {
+                    const uint8_t *p = &px[(y * cw + x) * 4];
+                    row += (0.2126 * p[2] + 0.7152 * p[1] + 0.0722 * p[0]) / 255.0;
+                }
+                total += row;
+                if (y < 24) {
+                    const double mean = row / cw;
+                    rows[y] = mean < 0.03 ? '.' : (char)('0' + (int)(mean * 9.99));
+                }
+            }
+            CGContextRelease(context);
+        }
+        mlog("png %s: %zux%zu mean %.4f top24 %s", name, CGImageGetWidth(image), CGImageGetHeight(image), total / (cw * ch), rows);
+        CGColorSpaceRelease(space);
+        CGImageRelease(image);
+        CFRelease(source);
+    }
+}
+
+// An encode of a 1920 x 1080 picture to PNG in this process: bytes and milliseconds.
+void pngSelfTest(const char *file = nullptr) {
+    @autoreleasepool {
+        const size_t w = 1920, h = 1080;
+        std::vector<uint8_t> px(w * h * 4);
+        for (size_t y = 0; y < h; ++y)
+            for (size_t x = 0; x < w; ++x) {
+                uint8_t *p = &px[(y * w + x) * 4];
+                p[0] = (uint8_t)(x >> 3); p[1] = (uint8_t)(y >> 2); p[2] = (uint8_t)((x ^ y) >> 4); p[3] = 255;
+            }
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGContextRef context = CGBitmapContextCreate(px.data(), w, h, 8, w * 4, space, (uint32_t)kCGImageAlphaPremultipliedFirst | (uint32_t)kCGBitmapByteOrder32Little);
+        CGImageRef image = context ? CGBitmapContextCreateImage(context) : nullptr;
+        const unsigned long long began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        NSMutableData *data = [NSMutableData data];
+        CGImageDestinationRef destination = image ? CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data, CFSTR("public.png"), 1, nullptr) : nullptr;
+        bool ok = false;
+        if (destination) {
+            CGImageDestinationAddImage(destination, image, nullptr);
+            ok = CGImageDestinationFinalize(destination);
+            CFRelease(destination);
+        }
+        mlog("png selftest: image %d destination %d finalize %d: %lu bytes in %llu ms", image != nullptr, destination != nullptr, ok, (unsigned long)data.length,
+             (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began) / 1000000ull);
+        if (image && file) {
+            unlink(file);
+            NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:file]];
+            CGImageDestinationRef toFile = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, CFSTR("public.png"), 1, nullptr);
+            bool fileOk = false;
+            if (toFile) {
+                CGImageDestinationAddImage(toFile, image, nullptr);
+                fileOk = CGImageDestinationFinalize(toFile);
+                CFRelease(toFile);
+            }
+            struct stat st = {};
+            const int statResult = stat(file, &st);
+            mlog("png filetest %s: destination %d finalize %d stat %d size %lld errno %d", file, toFile != nullptr, fileOk, statResult, (long long)st.st_size, errno);
+            unlink(file);
+        }
+        if (image)
+            CGImageRelease(image);
+        if (context)
+            CGContextRelease(context);
+        CGColorSpaceRelease(space);
+    }
+}
+
+// mali-fs-list=1: the render server lists SplashBoard's and FrontBoard's directories (name, size, modification time) at a few uptimes: whether the launch
+// snapshots of the apps are written again at the Home flick (the Data volume's clock starts at 0, so a file that was written in this boot has a small mtime).
+void fsListTree(const char *path, unsigned depth, unsigned *budget) {
+    DIR *dir = opendir(path);
+    if (!dir) {
+        mlog("fs %s: opendir errno %d", path, errno);
+        return;
+    }
+    while (dirent *entry = readdir(dir)) {
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+            continue;
+        if (!*budget)
+            break;
+        --*budget;
+        char child[512];
+        snprintf(child, sizeof child, "%s/%s", path, entry->d_name);
+        struct stat st = {};
+        if (lstat(child, &st) != 0)
+            continue;
+        const size_t length = strlen(child);
+        mlog("fs %s %lld %lld", length > 140 ? child + length - 140 : child, (long long)st.st_size, (long long)st.st_mtime);
+        if (S_ISREG(st.st_mode) && st.st_size > 1000 && length > 8 && !strcmp(child + length - 7, "@2x.png") && !strstr(child, "downscaled"))
+            pngDescribe(child);
+        if (S_ISDIR(st.st_mode) && depth > 1)
+            fsListTree(child, depth - 1, budget);
+    }
+    closedir(dir);
+}
+
+// The snapshots SplashBoard keeps of each app (<container>/Library/SplashBoard/Snapshots/<app> - {DEFAULT GROUP}/*.png, the picture the first launch of the app
+// shows before its own window is up) are made once and used until they are gone. The ones the Data volume came with were drawn while this GPU stack still left
+// black areas in what it composited (Safari's toolbar, most of Settings' and the App Store's windows: the first launch showed those black blocks, board
+// after board); the stack draws them right now (a Safari snapshot made after they were removed is the toolbar and a white page). They are removed once per Data
+// volume (a marker file next to them) and SplashBoard makes new ones at the next first launch of each app. mali-snapshots=keep leaves them alone, =redo
+// removes them at every boot (to test the first launches).
+unsigned snapshotRemoveTree(const char *path, unsigned depth) {
+    DIR *dir = opendir(path);
+    if (!dir)
+        return 0;
+    unsigned removed = 0;
+    while (dirent *entry = readdir(dir)) {
+        if (entry->d_name[0] == '.')
+            continue;
+        char child[1024];
+        snprintf(child, sizeof child, "%s/%s", path, entry->d_name);
+        struct stat st = {};
+        if (lstat(child, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode) && depth > 1) {
+            removed += snapshotRemoveTree(child, depth - 1);
+        } else if (S_ISREG(st.st_mode)) {
+            const size_t length = strlen(entry->d_name);
+            if (length > 4 && (!strcmp(entry->d_name + length - 4, ".png") || !strcmp(entry->d_name + length - 4, ".ktx")) && unlink(child) == 0)
+                ++removed;
+        }
+    }
+    closedir(dir);
+    return removed;
+}
+
+void snapshotMigrate() {
+    char mode[8] = {};
+    bootArgValue("mali-snapshots", mode, sizeof mode);
+    if (!strcmp(mode, "keep"))
+        return;
+    const char *marker = "/var/mobile/Library/SplashBoard/.malimetal-snapshots-1";
+    if (strcmp(mode, "redo") && access(marker, F_OK) == 0)
+        return;
+    const unsigned long long began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    unsigned removed = snapshotRemoveTree("/var/mobile/Library/SplashBoard/Snapshots", 6);
+    unsigned containers = 0;
+    const char *apps = "/var/mobile/Containers/Data/Application";
+    if (DIR *dir = opendir(apps)) {
+        while (dirent *entry = readdir(dir)) {
+            if (entry->d_name[0] == '.')
+                continue;
+            char snapshots[600];
+            snprintf(snapshots, sizeof snapshots, "%s/%s/Library/SplashBoard/Snapshots", apps, entry->d_name);
+            const unsigned count = snapshotRemoveTree(snapshots, 6);
+            if (count) {
+                removed += count;
+                ++containers;
+            }
+        }
+        closedir(dir);
+    }
+    int markerErrno = 0;
+    const int fd = open(marker, O_WRONLY | O_CREAT, 0644);
+    if (fd >= 0)
+        close(fd);
+    else
+        markerErrno = errno;
+    mlog("snapshots: removed %u old snapshot pictures of %u apps in %llu ms, marker %s (errno %d)", removed, containers,
+         (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - began) / 1000000ull, fd >= 0 ? "written" : "NOT written", markerErrno);
+}
+
+// mali-snapshots-at=SECS: at that uptime instead of at once (SplashBoard makes the new pictures right after the old ones are gone, and while the system is
+// still starting -- the first minutes after boot load every core and the GPU -- the pictures it makes come out empty or cut: Photos and Messages black,
+// Safari's and the App Store's with a black top).
+void *snapshotMigrateThread(void *) {
+    char at[16] = {};
+    unsigned long seconds = 0;
+    if (bootArgValue("mali-snapshots-at", at, sizeof at))
+        seconds = strtoul(at, nullptr, 10);
+    while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000000ull < seconds)
+        sleep(1);
+    snapshotMigrate();
+    return nullptr;
+}
+
+void *fsListThread(void *) {
+    static const unsigned when[] = {120, 220, 300, 400};
+    for (unsigned at : when) {
+        while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000000ull < at)
+            sleep(1);
+        mlog("fs list at %u s", at);
+        if (at == 120)
+            pngSelfTest();
+        static const char *const roots[] = {"/var/mobile/Library/SplashBoard", "/var/mobile/Library/FrontBoard"};
+        for (const char *root : roots) {
+            unsigned budget = 150;
+            fsListTree(root, 6, &budget);
+        }
+        // the apps that have a container keep their snapshots in it: <container>/Library/SplashBoard
+        const char *apps = "/var/mobile/Containers/Data/Application";
+        if (DIR *dir = opendir(apps)) {
+            unsigned containers = 0;
+            while (dirent *entry = readdir(dir)) {
+                if (entry->d_name[0] == '.')
+                    continue;
+                ++containers;
+                char splash[512];
+                snprintf(splash, sizeof splash, "%s/%s/Library/SplashBoard", apps, entry->d_name);
+                struct stat st = {};
+                if (stat(splash, &st) != 0)
+                    continue;
+                mlog("fs container %s has SplashBoard", entry->d_name);
+                unsigned budget = 60;
+                fsListTree(splash, 6, &budget);
+            }
+            closedir(dir);
+            mlog("fs containers %u", containers);
+        } else {
+            mlog("fs %s: opendir errno %d", apps, errno);
+        }
+    }
+    return nullptr;
+}
+
+// mali-fs-list=1 in SpringBoard: the snapshot classes the runtime has (name, image) and the methods of the ones that save a snapshot.
+void snapshotClasses() {
+    unsigned count = 0;
+    Class *classes = objc_copyClassList(&count);
+    for (unsigned i = 0; i < count; ++i) {
+        const char *name = class_getName(classes[i]);
+        if (!strstr(name, "Snapshot"))
+            continue;
+        const char *image = class_getImageName(classes[i]);
+        const char *leaf = image ? strrchr(image, '/') : nullptr;
+        mlog("cls %s (%s)", name, leaf ? leaf + 1 : "?");
+        if (!strstr(name, "XBApplicationSnapshot") && strcmp(name, "XBSnapshotContainerIdentity") && !strstr(name, "SBSceneSnapshot") && !strstr(name, "FBSceneSnapshot"))
+            continue;
+        for (int meta = 0; meta < 2; ++meta) {
+            unsigned methods = 0;
+            Method *list = class_copyMethodList(meta ? object_getClass(classes[i]) : classes[i], &methods);
+            char line[200];
+            size_t used = 0;
+            line[0] = 0;
+            for (unsigned m = 0; m < methods; ++m) {
+                const char *selector = sel_getName(method_getName(list[m]));
+                const size_t length = strlen(selector);
+                if (used + length + 2 >= 150) {
+                    mlog("  %s%s %s", meta ? "+" : "-", name + (strlen(name) > 20 ? strlen(name) - 20 : 0), line);
+                    used = 0;
+                    line[0] = 0;
+                }
+                used += snprintf(line + used, sizeof line - used, "%s ", selector);
+            }
+            if (used)
+                mlog("  %s%s %s", meta ? "+" : "-", name + (strlen(name) > 20 ? strlen(name) - 20 : 0), line);
+            free(list);
+        }
+    }
+    free(classes);
+}
+
+void *pngTestThread(void *) {
+    static const unsigned when[] = {130, 250};
+    for (unsigned at : when) {
+        while (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000000ull < at)
+            sleep(1);
+        mlog("png test at %u s", at);
+        if (at == 130)
+            snapshotClasses();
+        pngSelfTest("/var/mobile/Library/SplashBoard/Snapshots/selftest.png");
+    }
+    return nullptr;
+}
+
 void *memoryThread(void *) {
     for (unsigned i = 0; i < 40; ++i) {
         logMemory("t");
@@ -1499,9 +1826,25 @@ id openDevice(unsigned port) {
         if (k.retain)
             k.retain(port);
         const uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000;
+        char problem0[16];
         if (strcmp(getprogname(), "backboardd") != 0)
             logMemory("entry");
         mlog("metal: plugin in %s (pid %d), accelerator port %#x", getprogname(), getpid(), port);
+        if (!strcmp(getprogname(), "SpringBoard")) {
+            char at[16];
+            if (bootArgValue("mali-snapshots-at", at, sizeof at)) {
+                pthread_t migrateThread;
+                if (pthread_create(&migrateThread, nullptr, snapshotMigrateThread, nullptr) == 0)
+                    pthread_detach(migrateThread);
+            } else {
+                snapshotMigrate();
+            }
+        }
+        if (!strcmp(getprogname(), "SpringBoard") && bootArgValue("mali-fs-list", problem0, sizeof problem0)) {
+            pthread_t pngThread;
+            if (pthread_create(&pngThread, nullptr, pngTestThread, nullptr) == 0)
+                pthread_detach(pngThread);
+        }
         const bool server = strcmp(getprogname(), "backboardd") == 0;
         if (server)
             logFramebufferChoice("open");
@@ -1565,6 +1908,13 @@ id openDevice(unsigned port) {
             setenv("M2V_YCBCR_MEMO", memo, 0);
         }
         {
+            // mali-sched-wait=1: the command buffers of a client that work on IOSurfaces are scheduled when the GPU is done with them, not when
+            // submitted (see schedWaitOn in the frontend); =2: the render server's too.
+            char wait[8];
+            if (bootArgValue("mali-sched-wait", wait, sizeof wait) && (!server || wait[0] == '2'))
+                setenv("NATIVE_METAL_SCHED_WAIT", wait, 1);
+        }
+        {
             // mali-ycbcr-filter=device: a linear sample of a converted two-plane YCbCr texture (the wallpaper) is the device's own filter of the
             // converted image's texels, as every other texture's is, and not Metal's filter emulated exactly in the fragment function (about 570
             // instructions a sample: on the board at 750 MHz the wallpaper's full-screen pass took 22.5 ms with the emulation, 7.9 ms without).
@@ -1573,8 +1923,16 @@ id openDevice(unsigned port) {
             if (bootArgValue("mali-ycbcr-filter", filter, sizeof filter))
                 setenv("M2V_YCBCR_FILTER", filter, 0);
         }
-        if (server)
-            startDumpFromBootArgs();
+        {
+            // mali-dump-proc=NAME: the dump (mali-dump=..., mali-dump-image=..., mali-dump-map=1) is that client's instead of the render server's:
+            // what a process that renders into an IOSurface for the server (PosterBoard's poster snapshots) drew, as its own GPU sees it.
+            char proc[32];
+            if (bootArgValue("mali-dump-proc", proc, sizeof proc)) {
+                if (!strcmp(proc, getprogname()))
+                    startDumpFromBootArgs();
+            } else if (server)
+                startDumpFromBootArgs();
+        }
         // mali-cache=NAME: the shader cache is the directory "m2v-NAME" (keep the name short) instead of "m2v": an empty one, so every pipeline is compiled
         // again. The shader compiler's statistics (mali-bifrost-debug=shaderdb) are printed for a pipeline that is compiled, not for one the cache has.
         char leaf[24] = "m2v";
@@ -1629,6 +1987,11 @@ id openDevice(unsigned port) {
                 pthread_detach(thread);
         }
         mlog("metal: %s (%llu ms)", device ? "device ready, handing it to the discovery" : "no device", (unsigned long long)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000 - began));
+        if (server && bootArgValue("mali-fs-list", problem0, sizeof problem0)) {
+            pthread_t thread;
+            if (pthread_create(&thread, nullptr, fsListThread, nullptr) == 0)
+                pthread_detach(thread);
+        }
         if (device && server) {
             pthread_t thread;
             if (pthread_create(&thread, nullptr, statusThread, nullptr) == 0)

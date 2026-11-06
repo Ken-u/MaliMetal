@@ -55,7 +55,23 @@ extern "C" void sys_dcache_flush(void *start, size_t length) {
  uint64_t ctr;
  __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
  const size_t line = 4u << ((ctr >> 16) & 0xf);
- for (uintptr_t p = (uintptr_t)start & ~(uintptr_t)(line - 1); p < (uintptr_t)start + length; p += line) __asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
+ // Only the writable pages of the range: DC CIVAC on a page that is unmapped or mapped read-only (an IOSurface another process made, mapped coherent and read-only,
+ // which SpringBoard draws from while it makes the snapshots of the apps) is a data abort in this task, and the signal 11 ended SpringBoard over and over right
+ // after it started (the second start of a Data volume that had no snapshots). Such a page holds no stale line to clean.
+ uintptr_t from = (uintptr_t)start;
+ const uintptr_t to = from + length;
+ while (from < to) {
+  vm_address_t address = from;
+  vm_size_t size = 0;
+  vm_region_basic_info_data_64_t info;
+  mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+  mach_port_t object = MACH_PORT_NULL;
+  if (vm_region_64(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object) != KERN_SUCCESS || address >= to) break;
+  const uintptr_t end = std::min<uintptr_t>(to, (uintptr_t)address + size);
+  if (info.protection & VM_PROT_WRITE)
+   for (uintptr_t p = std::max<uintptr_t>(from, (uintptr_t)address) & ~(uintptr_t)(line - 1); p < end; p += line) __asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
+  from = (uintptr_t)address + size;
+ }
  __asm__ volatile("dsb sy" : : : "memory");
 }
 
@@ -1133,11 +1149,14 @@ NB_RESOURCE_SPI
 // owners keep the mapping live through this phase. Maintain each exact CPU
 // range once; no address identity or decision is carried into another phase
 // or command, and distinct/partially overlapping ranges retain their calls.
-// What the pictures the render server samples hold (METAL_SURFACE_PROBE, default on for the first lines): 128 words spread over the surface, after the
+// What the pictures the render server samples hold (METAL_SURFACE_PROBE=1; off by default: it reads the surface from the CPU, and a surface whose pages
+// were unmapped meanwhile -- SpringBoard makes and drops big ones while it renders the app snapshots -- is a data abort that ends the process): 128 words spread over the surface, after the
 // cache flush above made them what the GPU will read. The lock screen shows a black wallpaper and a clock cut by black shapes; "every surface is all
 // zero" and "they hold pictures" are very different causes. A surface is described its first three times and then every 60th time it is seen, so a
 // poster that draws late shows up as a surface that stops being empty.
 static void probeSurface(uintptr_t base,size_t size) {
+ static const bool wanted=[]{const char *value=getenv("METAL_SURFACE_PROBE");return value && value[0]=='1';}();
+ if(!wanted)return;
  static std::mutex lock;
  static std::unordered_map<uintptr_t,unsigned> seen;
  static unsigned lines=0;
@@ -1159,6 +1178,47 @@ static void probeSurface(uintptr_t base,size_t size) {
  snprintf(text,sizeof text,"surface %#llx %zuK seen %u: %u/128 words set, %u opaque, %u distinct (first %08x)",(unsigned long long)base,size>>10,times,nonzero,opaque,distinct,first);
  forwardConsole(text);
 }
+// METAL_BAND_PROBE=1 (off by default, for the reason of the surface probe above; 400 lines): a big surface (4 MiB and more) that holds a picture in some of its 24 horizontal bands and nothing in the
+// others is described when that pattern changes: the bands' emptiness, top first ("1" = 48 words spread over the band are all zero), at the flush before
+// the GPU reads the surface ("submit") and after it finished ("done"), and "complete" when a surface that was partial is whole again. A window
+// that opens with a black top and a ragged edge is a picture that was half written when it was composed; this says whether the half was missing from
+// memory already when the commit flushed the CPU's caches, and how long it stayed missing.
+static void probeBands(uintptr_t base,size_t size,const char *when) {
+ static std::mutex lock;
+ static std::unordered_map<uintptr_t,uint32_t> last;   // the last pattern seen per surface (0 = whole)
+ static unsigned lines=0;
+ if(!base || size<(4u<<20))return;
+ static const bool wanted=[]{const char *value=getenv("METAL_BAND_PROBE");return value && value[0]=='1';}();
+ if(!wanted)return;
+ const unsigned bands=24;
+ const volatile uint32_t *words=reinterpret_cast<const volatile uint32_t *>(base);
+ const size_t count=size/4;
+ uint32_t mask=0;unsigned empty=0;
+ for(unsigned b=0;b<bands;b++) {
+  const size_t from=count*b/bands,span=count/bands;
+  unsigned set=0;
+  for(unsigned i=0;i<48;i++)if(words[from+(span/48)*i])set++;
+  if(!set){mask|=1u<<b;empty++;}
+ }
+ const bool partial=empty && empty<bands;
+ std::lock_guard<std::mutex> guard(lock);
+ auto found=last.find(base);
+ const uint32_t before=found==last.end()?0:found->second;
+ if(!partial){
+  if(before && lines<400){++lines;char text[160];snprintf(text,sizeof text,"bands %#llx %zuK %s: complete (%u of %u bands empty)",(unsigned long long)base,size>>10,when,empty,bands);forwardConsole(text);}
+  last[base]=0;return;
+ }
+ if(before==mask)return;
+ last[base]=mask;
+ if(lines>=400)return;
+ ++lines;
+ char pattern[bands+1];
+ for(unsigned b=0;b<bands;b++)pattern[b]=(mask>>b)&1?'1':'0';
+ pattern[bands]=0;
+ char text[200];
+ snprintf(text,sizeof text,"bands %#llx %zuK %s: partial, empty bands %u of %u, top first %s",(unsigned long long)base,size>>10,when,empty,bands,pattern);
+ forwardConsole(text);
+}
 // iPadOS 27's sys_dcache_flush is a barrier alone (dsb ish; ret): the call did no maintenance, while finding each surface's base address
 // (IOSurfaceGetBaseAddress maps it into the task the first time) and sorting the ranges cost CPU on every commit and completion. The
 // kernel keeps imports right without it: read-only ones are mapped coherent, GPU-written ones are cleaned and invalidated when mapped and
@@ -1170,7 +1230,7 @@ static constexpr bool kSurfaceFlush=true;
 #endif
 // Diagnostic: while /private/var/ngpu/debug/no-surface-flush exists when the process starts, no surface is flushed here either.
 static const bool gSkipSurfaceFlush=access("/private/var/ngpu/debug/no-surface-flush",F_OK)==0;
-static void flushSurfaces(NSSet *surfaces) {
+static void flushSurfaces(NSSet *surfaces,const char *when="submit") {
  if(!kSurfaceFlush || !surfaces.count || gSkipSurfaceFlush)return;
  std::vector<std::pair<uintptr_t,size_t>> ranges;
  ranges.reserve(surfaces.count);
@@ -1184,6 +1244,7 @@ static void flushSurfaces(NSSet *surfaces) {
   sys_dcache_flush(reinterpret_cast<void *>(it->first),it->second);
   gSurfaceFlushBytes+=it->second;gTimeSurfaceFlush.add(began);
   probeSurface(it->first,it->second);
+  probeBands(it->first,it->second,when);
  }
 }
 // NATIVE_METAL_ASYNC_FLUSH=1 (boot-arg mali-aflush=1): the flush of a command buffer's render targets that its submission does before it hands the work
@@ -1738,6 +1799,7 @@ static void dumpSurfacesOnce(NSSet *textures,NSSet *owners) {
 @property(nonatomic) uint64_t committedUs;
 @property(nonatomic) uint32_t commitIndex;
 @property(nonatomic,strong) NSMutableArray *scheduledHandlers,*completedHandlers;
+@property(nonatomic) BOOL schedulingDeferred;   // NATIVE_METAL_SCHED_WAIT: its scheduled handlers wait for the GPU's completion (didSchedule, finish)
 @property(nonatomic,strong) NSMutableSet *surfaces;
 // Runtime handles retain GPU storage, but only the Objective-C owner retains
 // a no-copy deallocator, its memory owner and texture/heap ancestry.
@@ -1797,9 +1859,21 @@ static std::pair<uint32_t,uint32_t> dumpRange() {
  return range;
 }
 // Whether a command buffer being encoded now may be one to dump: its number is not known until it commits, and others may commit first.
+// NATIVE_METAL_DUMP_TIME=FROM:TO (boot-arg mali-dump-time=FROM,TO): the dump is only made while this process's uptime (CLOCK_UPTIME_RAW, seconds) is in the range.
+// While it is outside, every 5 seconds a line says what the uptime is (to tie it to the console's own clock).
+static bool dumpTimeOpen() {
+ static double from=0,to=0;
+ static const bool set=[]{const char *v=getenv("NATIVE_METAL_DUMP_TIME");return v && sscanf(v,"%lf:%lf",&from,&to)==2;}();
+ if(!set)return true;
+ const double now=(double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e9;
+ static std::atomic<double> last{-100};
+ if(now-last.load()>=5){last=now;fprintf(stderr,"native-metal dump clock: uptime %.3f s (window %.1f..%.1f)\n",now,from,to);}
+ return now>=from && now<=to;
+}
 static bool dumpMaybe(NBCommandBuffer *commandBuffer) {
  const auto range=dumpRange();
  if(!range.first || commandBuffer.dumpReadback)return false;
+ if(!dumpTimeOpen())return false;
  const uint64_t next=gAppCommits.load()+1;
  return next+16>=range.first && next<(uint64_t)range.first+range.second;
 }
@@ -1808,7 +1882,8 @@ static bool dumpMaybe(NBCommandBuffer *commandBuffer) {
 // command buffers (a small texture over hundreds of frames) costs little.
 static bool dumpOnly() {static const bool only=getenv("NATIVE_METAL_DUMP_ONLY")!=nullptr;return only;}
 static void dumpLine(NBCommandBuffer *commandBuffer,NSString *line) {
- if(dumpOnly() || !dumpMaybe(commandBuffer))return;
+ static const bool keepLog=getenv("NATIVE_METAL_DUMP_LOG")!=nullptr;   // NATIVE_METAL_DUMP_LOG=1: the draws' log as well as the images, under ONLY
+ if((dumpOnly() && !keepLog) || !dumpMaybe(commandBuffer))return;
  if(!commandBuffer.dumpLog)commandBuffer.dumpLog=[NSMutableArray array];
  if(commandBuffer.dumpLog.count<20000)[commandBuffer.dumpLog addObject:line];
 }
@@ -1839,6 +1914,9 @@ static bool dumpMatched(NSString *pipeline) {
  static NSString *const text=[]{const char *v=getenv("NATIVE_METAL_DUMP_DRAWS_MATCH");return v?@(v):nil;}();
  return text.length && [pipeline containsString:text];
 }
+static bool dumpSizeWanted(const NmbTextureDescriptor &d);
+static bool dumpSizeSet() {static const bool set=getenv("NATIVE_METAL_DUMP_SIZE")!=nullptr;return set;}
+static bool dumpSampledOn() {static const bool on=getenv("NATIVE_METAL_DUMP_SAMPLED")!=nullptr;return on;}
 static void dumpNote(NBCommandBuffer *commandBuffer,NSMutableArray *into,id texture,NSUInteger level,NSUInteger slice,NSString *where) {
  if(!texture || ![texture isKindOfClass:[NBTexture class]])return;
  for(NSDictionary *seen in commandBuffer.dumpTargets)
@@ -2154,15 +2232,18 @@ static bool wallpaperTexture(NBTexture *texture) {
                           [_dumpPipeline dumpInfo]?:@"no pipeline",_dumpDepth?[_dumpDepth dumpInfo]:@"none"]);
  for(NSNumber *key in [_dumpBound.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
   const uint32_t k=key.unsignedIntValue;id value=_dumpBound[key];
+  static const bool texturesOnly=getenv("NATIVE_METAL_DUMP_DRAWS_TEX")!=nullptr;   // the draws' textures and constants, not every buffer and sampler
+  if(texturesOnly && !([value isKindOfClass:[NBTexture class]] || [value isKindOfClass:[NSData class]]))continue;
   // Key stage << 8 | index: stages 0-2 buffers and bytes, 4-6 textures, 8-10 samplers (compute, vertex, fragment).
   const uint32_t stage=(k>>8)&3,kind=(k>>8)>>2;
   NSString *where=[NSString stringWithFormat:@"  %s %s %u",stage==1?"vertex":stage==2?"fragment":"kernel",kind==1?"texture":kind==2?"sampler":"",
                    k&0xff];
   if(kind==1 && [value isKindOfClass:[NBTexture class]]) {
    NBTexture *t=value;const NmbTextureDescriptor d=t.descriptor;
-   dumpLine(_commandBuffer,[NSString stringWithFormat:@"%@: type %llu f%llu %llux%llux%llu array %llu mips %llu%@",where,(unsigned long long)d.type,
+   dumpLine(_commandBuffer,[NSString stringWithFormat:@"%@: type %llu f%llu %llux%llux%llu array %llu mips %llu %s%@",where,(unsigned long long)d.type,
                             (unsigned long long)d.format,(unsigned long long)d.width,(unsigned long long)d.height,(unsigned long long)d.depth,
-                            (unsigned long long)d.array_length,(unsigned long long)d.levels,t.label.length?[@" " stringByAppendingString:t.label]:@""]);
+                            (unsigned long long)d.array_length,(unsigned long long)d.levels,t.surface?"surface":t.buffer.wrapped?"nocopy":t.buffer?"buffer":"own",
+                            t.label.length?[@" " stringByAppendingString:t.label]:@""]);
   } else if(kind==2 && [value isKindOfClass:[NBSampler class]]) {
    const NmbSamplerDescriptor d=[(NBSampler *)value descriptor];
    dumpLine(_commandBuffer,[NSString stringWithFormat:@"%@: min %llu mag %llu mip %llu address %llu,%llu,%llu compare %llu lod %g..%g",where,
@@ -2199,6 +2280,11 @@ static bool wallpaperTexture(NBTexture *texture) {
   dumpNote(_commandBuffer,_commandBuffer.dumpTargets,texture,0,0,
            [NSString stringWithFormat:@"kernel %u texture %lu",_commandBuffer.dumpKernels,(unsigned long)index]);
   if(_commandBuffer.dumpTargets.count>before)[_dumpEntries addObject:_commandBuffer.dumpTargets.lastObject];
+ }
+ // NATIVE_METAL_DUMP_SAMPLED=1 (with NATIVE_METAL_DUMP_SIZE): the fragment textures of that size are read back after the command buffer too
+ if(texture && stage==2 && dumpSampledOn() && ([(NBTexture *)texture surface] || [(NBTexture *)texture buffer]) && dumpSizeWanted([(NBTexture *)texture descriptor]) && dumpMaybe(_commandBuffer)) {
+  if(!_commandBuffer.dumpTargets)_commandBuffer.dumpTargets=[NSMutableArray array];
+  dumpNote(_commandBuffer,_commandBuffer.dumpTargets,texture,0,0,[NSString stringWithFormat:@"pass %u sampled %lu",_commandBuffer.dumpPasses,(unsigned long)index]);
  }
  if(stage==2 && index<16)_fragmentFormats[index]=texture?(uint32_t)[(NBTexture *)texture descriptor].format:0;
  if(stage==2 && index<16)_fragmentWallpaper[index]=wallpaperFit() && texture && _fragmentFormats[index]==500 && wallpaperTexture((NBTexture *)texture);
@@ -2652,6 +2738,8 @@ static void dumpPrint(uint64_t appIndex,NSDictionary *read) {
           (unsigned long)[t[@"level"] unsignedIntegerValue],(unsigned long)[t[@"slice"] unsignedIntegerValue]);
  if(read[@"skip"]){fprintf(stderr,"%s: %s\n",head,[read[@"skip"] UTF8String]);return;}
  const unsigned w=[read[@"w"] unsignedIntValue],rows=[read[@"rows"] unsignedIntValue],bpp=[read[@"bpp"] unsignedIntValue];
+ const unsigned fullH=read[@"h"]?[read[@"h"] unsignedIntValue]:rows;   // the picture's height: the readback holds `rows` rows spread down it
+ auto realRow=[&](unsigned r)->unsigned{return rows==fullH?r:(unsigned)(((uint64_t)(2*r+1)*fullH)/(2*(uint64_t)rows));};
  const uint32_t format=[read[@"format"] unsignedIntValue];
  const uint8_t *bytes=(const uint8_t *)[(id<MTLBuffer>)read[@"buffer"] contents];
  if(!bytes){fprintf(stderr,"%s: no readback contents\n",head);return;}
@@ -2689,6 +2777,86 @@ static void dumpPrint(uint64_t appIndex,NSDictionary *read) {
   }
   fprintf(stderr,"native-metal dump cb %llu:   |%s|\n",(unsigned long long)appIndex,grid);
  }
+ // NATIVE_METAL_DUMP_MAP=1 (boot-arg mali-dump-map=1) with a NATIVE_METAL_DUMP_IMAGE target: instead of the base64 (a long line comes through the
+ // serial console in pieces that another thread's lines can cut), two 64x36 maps of the picture, the GPU's readback and the memory a reader of the
+ // surface gets (the surface's rows after the CPU's caches are cleaned and invalidated: what the render server's GPU reads of it), and the rows where
+ // the two differ. A picture that is whole in the first and torn in the second was not written back to the surface's memory.
+ if([read[@"image"] boolValue] && getenv("NATIVE_METAL_DUMP_MAP")) {
+  {
+   // the maps of a target are printed when its picture changed (a hash of the readback, per surface or texture)
+   static std::mutex lock;static std::unordered_map<uintptr_t,uint64_t> lastHash;static std::unordered_map<uintptr_t,unsigned> unchanged;
+   uint64_t hash=1469598103934665603ull;
+   const uint64_t *words=(const uint64_t *)bytes;const size_t count=((size_t)rows*w*bpp)/8;
+   for(size_t i=0;i<count;i++){hash^=words[i];hash*=1099511628211ull;}
+   const uintptr_t key=texture.surface?(uintptr_t)IOSurfaceGetBaseAddress(texture.surface):(uintptr_t)(__bridge void *)texture;
+   bool same;unsigned repeats=0;
+   {std::lock_guard<std::mutex> guard(lock);auto it=lastHash.find(key);same=it!=lastHash.end() && it->second==hash;lastHash[key]=hash;if(same)repeats=++unchanged[key];else unchanged[key]=0;}
+   if(same){
+    if(repeats%100==0)fprintf(stderr,"native-metal dump cb %llu: %s %llx unchanged x%u hash %016llx\n",(unsigned long long)appIndex,[t[@"where"] UTF8String],(unsigned long long)key,repeats,(unsigned long long)hash);
+    return;
+   }
+   {static std::mutex limitLock;static std::unordered_map<uintptr_t,double> lastMap;const double now=(double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW)/1e9;
+    std::lock_guard<std::mutex> guard(limitLock);double &last=lastMap[key];
+    if(now-last<0.2)return;   // at most five sets of maps a second per picture (the console's line rate)
+    last=now;}
+   fprintf(stderr,"native-metal dump cb %llu: %s surface %llx %ux%u hash %016llx\n",(unsigned long long)appIndex,[t[@"where"] UTF8String],(unsigned long long)key,w,rows,(unsigned long long)hash);
+  }
+  const unsigned level=(unsigned)[t[@"level"] unsignedIntegerValue],slice=(unsigned)[t[@"slice"] unsignedIntegerValue];
+  const uint8_t *cpu=nullptr;
+  if(texture.surface && !level && !slice && !texture.pvrtc) {
+   uint8_t *base=(uint8_t *)IOSurfaceGetBaseAddress(texture.surface);
+   if(base){sys_dcache_flush(base,IOSurfaceGetAllocSize(texture.surface));cpu=base+texture.offset;}
+  }
+  // A texture over a client's memory (a no-copy buffer): that memory as this process's CPU reads it, caches included and not cleaned, against the readback
+  // (what the GPU read of it from RAM).
+  if(!cpu && !texture.surface && texture.buffer.wrapped && texture.rowBytes && !level && !slice && !texture.pvrtc)
+   cpu=(const uint8_t *)texture.buffer.wrapped+texture.offset;
+  const size_t cpuRow=texture.rowBytes;
+  auto luma=[&](const uint8_t *p)->char {
+   float c[4]={};unsigned ch=1;
+   if(!dumpTexel(format,p,c,&ch))return '?';
+   if(ch==4 && c[3]<=0)return ' ';
+   float l=0;const unsigned n=std::min(ch,3u);bool nan=false;
+   for(unsigned i=0;i<n;i++){if(std::isnan(c[i]))nan=true;l+=c[i];}
+   if(nan)return '!';
+   l/=n;
+   return l==0?'.':l>1?'+':l<0?'-':(char)('0'+std::min(9,(int)(l*10)));
+  };
+  const unsigned mapW=64,mapH=36;
+  for(int which=0;which<2;which++) {
+   if(which==1 && !cpu){fprintf(stderr,"native-metal dump cb %llu: %s cpu map: no surface\n",(unsigned long long)appIndex,[t[@"where"] UTF8String]);break;}
+   for(unsigned gy=0;gy<mapH;gy++) {
+    char line[mapW+1];
+    for(unsigned gx=0;gx<mapW;gx++) {
+     const unsigned x=(2*gx+1)*w/(2*mapW),y=(2*gy+1)*rows/(2*mapH);
+     line[gx]=luma(which==0?bytes+((size_t)y*w+x)*bpp:cpu+(size_t)realRow(y)*cpuRow+(size_t)x*bpp);
+    }
+    line[mapW]=0;
+    fprintf(stderr,"native-metal dump map cb %llu: %s %s %02u|%s|\n",(unsigned long long)appIndex,[t[@"where"] UTF8String],which?"cpu":"gpu",gy,line);
+   }
+  }
+  if(cpu) {
+   char runs[200]={};size_t used=0;unsigned bad=0,first=~0u,last=0,count=0;uint32_t gv=0,cv=0;unsigned fx=0;
+   auto flush=[&]{
+    if(first==~0u)return;
+    if(count<8 && used<sizeof runs-24)used+=snprintf(runs+used,sizeof runs-used," %u-%u",first,last);
+    count++;first=~0u;
+   };
+   for(unsigned r=0;r<rows;r++) {
+    const uint8_t *g=bytes+(size_t)r*w*bpp,*c=cpu+(size_t)realRow(r)*cpuRow;
+    if(!memcmp(g,c,(size_t)w*bpp)){flush();continue;}
+    if(!bad){for(unsigned x=0;x<w;x++)if(memcmp(g+(size_t)x*bpp,c+(size_t)x*bpp,bpp)){fx=x;memcpy(&gv,g+(size_t)x*bpp,std::min<unsigned>(bpp,4));memcpy(&cv,c+(size_t)x*bpp,std::min<unsigned>(bpp,4));break;}}
+    bad++;
+    if(first==~0u)first=r;
+    last=r;
+    (void)0;
+   }
+   flush();
+   fprintf(stderr,"native-metal dump cb %llu: %s cpu view differs from the readback in %u of %u rows (%u runs:%s); first at x %u: gpu %08x cpu %08x\n",
+           (unsigned long long)appIndex,[t[@"where"] UTF8String],bad,rows,count,runs,fx,gv,cv);
+  }
+  return;
+ }
  // NATIVE_METAL_DUMP_IMAGE: the whole texture, its rows top down as the format stores them, in base64 lines of 6 KiB.
  if([read[@"image"] boolValue]) {
   NSString *text=[[NSData dataWithBytesNoCopy:(void *)bytes length:(NSUInteger)rows*w*bpp freeWhenDone:NO] base64EncodedStringWithOptions:0];
@@ -2708,11 +2876,16 @@ static bool dumpImageWanted(NSString *where) {
  for(NSString *w in wanted)if(w.length && ([w isEqualToString:@"all"] || [where containsString:w]))return true;
  return false;
 }
+// NATIVE_METAL_DUMP_SIZE=WxH (boot-arg mali-dump-size=WxH): only the targets of that size are dumped as images.
+static bool dumpSizeWanted(const NmbTextureDescriptor &d) {
+ static unsigned w=0,h=0,minW=0;static const bool set=[]{const char *v=getenv("NATIVE_METAL_DUMP_SIZE");const char *m=getenv("NATIVE_METAL_DUMP_MINW");if(m)minW=(unsigned)atoi(m);return v && sscanf(v,"%ux%u",&w,&h)==2;}();
+ return (!set || (d.width==w && d.height==h)) && d.width>=minW;
+}
 // The readback of `source`'s targets, by a command buffer of the plugin's own committed after it on its queue.
 static void dumpReadback(NBCommandBuffer *source,uint64_t appIndex) {
  NSArray *targets=[source.dumpTargets copy];
  if(dumpOnly())targets=[targets filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(NSDictionary *t,NSDictionary *bindings){(void)bindings;
-  return dumpImageWanted(t[@"where"]);
+  return dumpImageWanted(t[@"where"]) && dumpSizeWanted(((NBTexture *)t[@"texture"]).descriptor);
  }]];
  else fprintf(stderr,"native-metal dump cb %llu: %lu targets, %u passes, %u kernels\n",(unsigned long long)appIndex,
               (unsigned long)targets.count,source.dumpPasses,source.dumpKernels);
@@ -2732,15 +2905,16 @@ static void dumpReadback(NBCommandBuffer *source,uint64_t appIndex) {
                  texture.storageMode==MTLStorageModeMemoryless?@"memoryless":nil;
   if(skip){[reads addObject:@{@"target":t,@"skip":skip}];continue;}
   const NSUInteger w=std::max<NSUInteger>(1,(NSUInteger)d.width>>level),h=std::max<NSUInteger>(1,(NSUInteger)d.height>>level);
-  const bool image=dumpImageWanted(t[@"where"]);
-  const NSUInteger rows=image?h:std::min<NSUInteger>(h,64),rowBytes=w*bpp;
+  const bool image=dumpImageWanted(t[@"where"]) && dumpSizeWanted(d);
+  // (the maps are 36 rows: 72 rows spread down the picture are enough, and a 1920x1080 target read back whole every frame is not)
+  const NSUInteger rows=image?(getenv("NATIVE_METAL_DUMP_MAP")?std::min<NSUInteger>(h,72):h):std::min<NSUInteger>(h,64),rowBytes=w*bpp;
   id<MTLBuffer> buffer=[gDeviceObject newBufferWithLength:rowBytes*rows options:MTLResourceStorageModeShared];
   if(!buffer){[reads addObject:@{@"target":t,@"skip":@"no readback buffer"}];continue;}
   for(NSUInteger r=0;r<rows;r++)
    [blit copyFromTexture:(id<MTLTexture>)texture sourceSlice:slice sourceLevel:level sourceOrigin:MTLOriginMake(0,(2*r+1)*h/(2*rows),0)
               sourceSize:MTLSizeMake(w,1,1) toBuffer:buffer destinationOffset:r*rowBytes destinationBytesPerRow:rowBytes
               destinationBytesPerImage:rowBytes];
-  [reads addObject:@{@"target":t,@"buffer":buffer,@"w":@(w),@"rows":@(rows),@"bpp":@(bpp),@"format":@((uint32_t)d.format),@"image":@(image)}];
+  [reads addObject:@{@"target":t,@"buffer":buffer,@"w":@(w),@"rows":@(rows),@"h":@(h),@"bpp":@(bpp),@"format":@((uint32_t)d.format),@"image":@(image)}];
  }
  [blit endEncoding];
  [(id<MTLCommandBuffer>)readback addCompletedHandler:^(id<MTLCommandBuffer> done) {
@@ -2751,6 +2925,18 @@ static void dumpReadback(NBCommandBuffer *source,uint64_t appIndex) {
  [(id<MTLCommandBuffer>)readback commit];
 }
 
+// NATIVE_METAL_SCHED_WAIT (boot-arg mali-sched-wait=1, default off): in a process other than the render server, a command buffer that works on
+// an IOSurface is scheduled when the GPU has finished it. On the hardware this runs on, a consumer's work on a surface that a producer's command
+// buffer has been scheduled for is ordered after it (the producer's process hands the surface over once "scheduled" is delivered: CoreAnimation's
+// offscreen renders, PosterBoard's snapshots); here each process has queues of its own that the GPU runs side by side, so the render server's pass that
+// samples the surface can run while the producer's passes are half done (the Settings > Wallpaper preview that kept the picture's finished blocks and the
+// placeholder's gray for the rest, and the black blocks of an app's first frames).
+// =2: the render server's command buffers too (a snapshot it renders for another process is handed over once "scheduled" is delivered).
+static int schedWaitMode() {
+ static const int mode=[]{const char *v=getenv("NATIVE_METAL_SCHED_WAIT");return v && (v[0]=='1' || v[0]=='2')?v[0]-'0':0;}();
+ return mode;
+}
+static bool schedWaitOn() {return schedWaitMode()!=0;}
 @implementation NBCommandBuffer
 // IOGPUMetalCommandBuffer's userDictionary: a mutable dictionary per command buffer, which MPS keeps its per-buffer state in (nil lost it).
 static char kUserDictionaryKey;
@@ -2947,6 +3133,11 @@ static char kUserDictionaryKey;
   CommitRecord &r=gCommitRing[self.commitIndex%32];
   if(r.index==self.commitIndex)r.scheduledUs=took;
  }
+ if(schedWaitOn() && (schedWaitMode()==2 || !gCountsSurfaceUse) && !self.failedLocally && _surfaces.count) {
+  // finish delivers it, once the GPU is done with the surfaces
+  @synchronized(self){self.schedulingDeferred=YES;}
+  return;
+ }
  NSArray *handlers;
  @synchronized(self){
   _schedulingDelivered=YES;handlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];
@@ -2961,7 +3152,13 @@ static char kUserDictionaryKey;
 }
 // After completion (or a refusal): invalidate the CPU's view of imported surfaces, then completed handlers, once.
 - (void)finish {
- flushSurfaces(_surfaces);
+ flushSurfaces(_surfaces,"done");
+ if(self.schedulingDeferred) {
+  NSArray *scheduledHandlers;
+  @synchronized(self){self.schedulingDeferred=NO;_schedulingDelivered=YES;scheduledHandlers=[_scheduledHandlers copy];[_scheduledHandlers removeAllObjects];}
+  for(MTLCommandBufferHandler block in scheduledHandlers)block((id<MTLCommandBuffer>)self);
+  dispatch_group_leave(_schedulingHandlers);
+ }
  // Actual GPU completion (or a local refusal that never submitted) is the
  // release point. A retained completed command must not pin every old frame.
  [_surfaces removeAllObjects];[_resourceOwners removeAllObjects];
