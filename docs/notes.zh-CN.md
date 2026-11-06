@@ -490,3 +490,52 @@ python3 tools/xnu-probe/frame_timeline.py TAG --gesture 4 --before 60 --after 40
 - `mali-dump=FIRST,COUNT`、`mali-dump-words=N` 抓某几个命令缓冲的所有 draw；壁纸在 cb 7–12（约 80–125 s）才出现，窗口要开宽（`1,40`）；`mali-dump-match` 没有按 draw 过滤，直接 `rg` 要的行。
 - 一行最多约 180 字符，要看完整的顶点把 `mali-dump-words` 设到 64。
 - 内核命令行 ≤ 1000 字节：OPi5 默认 772 字节，加了 `mali-wallpaper-fit=1` 是 793。
+
+## Orange Pi 5：首次打开 App 的黑块是启动快照，不是实时合成（2026-11-06，`板子运行 d20–d39`）
+
+用户反馈：打开 App 时（首次最明显）会出现黑色块，Settings → 墙纸的锁屏预览固定花屏，锁屏会闪。下面按「板上观察 / 推断」分开写。
+
+### 1. 两层原因 [板上]
+
+- **旧快照**：SplashBoard 给每个 App 存的启动画面（`<容器>/Library/SplashBoard/Snapshots/<bundle> - {DEFAULT GROUP}/*.png`，系统 App 在 `/var/mobile/Library/SplashBoard/Snapshots`）只在缺失时生成一次，之后一直复用。
+  Data 卷种子里的那批是旧 GPU 栈画的（Settings 均值 0.32、App Store 0.10、Photos 顶部 20 行全黑、Safari 顶上一条黑带），首次打开 App 的缩放动画里就是这些黑块（`d25_*`）。
+  这些 PNG 在 backboardd 里 `unlink` 会 EPERM，SpringBoard 里可以。
+- **新生成的也是抽签**：删掉旧的以后 SplashBoard 重新画，画出来一半是废的：d28 Photos、Messages 全 0，Safari 顶上黑带（均值 0.84），App Store 0.64；d29 Photos、Messages、Safari 全 0；d31 Photos、Messages 全 0；d32 Settings 0.49、Photos、Safari 全 0。
+  全 0 的 PNG 在启动动画里就是一块黑矩形（`d29_all.png`、`d30_all.png`）。同一批里有的好有的坏、跨次启动不一样，所以是竞态，不是确定性的失败。
+- **生成的位置**：SplashBoard 的 `XBApplicationSnapshotImageGenerator` 在 SpringBoard 进程里（`splashboardd` 累计 CPU 只有 0.3 s，不画图）。数据来自 `FBSceneSnapshot`，要渲染服务（backboardd）把场景画进一个 IOSurface，SpringBoard 再读出来编码成 PNG。
+  PNG 的时间戳在 SpringBoard 起来后约 4 s（启动时的一遍），或第一次启动 App 时（d30，删除发生在 155 s，PNG 到 241 s 才出现）。
+
+### 2. 修法 [板上验证]
+
+- **渲染服务也在 GPU 画完以后才通知「已调度」**（`mali-sched-wait=2`，`NATIVE_METAL_SCHED_WAIT=2`）。真机上消费者在生产者的「scheduled」之后才碰 surface，因为 IOSurface 的 CPU 访问会等 GPU；这里没有这个等待，
+  backboardd 提交就通知，SpringBoard 立刻读，读到的是没画完或还没开始画的内存。`=1`（只管客户端进程）原来就有，对这个问题没有用（d31、d32：仍然每次 2–3 张坏）；`=2` 把 backboardd 自己也算上。
+- 结果（同一个内核，只换参数，`mali-snapshots=redo`）：
+
+| 参数 | 轮次 | 5 张启动图的亮度均值 / 状态 |
+| --- | --- | --- |
+| 无 | d28、d29 | 每轮 2–4 张坏 |
+| `mali-sched-wait=1` | d31、d32 | 每轮 2–3 张坏 |
+| `mali-sched-wait=2` | d33、d34 | 两轮 10 张全好（0.95–1.00，上 24 个采样行全亮），首次打开的录像里没有黑块，0 次 SIGSEGV，显示栅栏超时 0 次 |
+
+  副作用：显示栅栏「提交时 GPU 还没做完」的交换从 1045/1060 降到 21/810，等待的平均时间 14.5 ms → 4.0 ms，285 s 内的翻页 1099 → 870（少了重复的呈现；手势帧率没有量，见下面「没做」）。
+- **旧快照一次性换掉**（`snapshotMigrate`，SpringBoard，标记文件 `/var/mobile/Library/SplashBoard/.malimetal-snapshots-1`）：删掉所有 `*.png`、`*.ktx`，之后 SplashBoard 自己重画。`mali-snapshots=keep|redo`、`mali-snapshots-at=SECS`（等到那个开机时间再删）。
+  对照 d25（旧快照）：Photos、App Store、Settings 的首次打开有大黑块；d33/d34：五个 App 的首次打开都是白底加状态栏，没有黑块。
+- **安全修复**（SpringBoard 一直画快照以后暴露的）：d26/d27 里 SpringBoard 在 80 s 起连续 16 次 SIGSEGV（`esr 0x92000007`，翻译错误，读）。故障地址正好是默认开着的 `probeSurface` 读第 31 个采样字的位置：
+  那些 surface 的页在两次探测之间被取消映射了。探针（`METAL_SURFACE_PROBE=1`、`METAL_BAND_PROBE=1`）改成默认关；`sys_dcache_flush` 只处理已映射且可写的页（`vm_region_64`）。之后 12 轮（d28–d39）0 次崩溃。
+
+### 3. 没解决 / 没验证
+
+- **锁屏相册（长按锁屏进「自定义」后的卡片轮播）布局是花的**：卡片缩小、裁在右上角，旁边多一条竖带（`lockpress`，d35–d39 的录像，`f200.png`）。`mali-sched-wait=2` 和 `mali-wallpaper-fit=0` 下都一样，所以既不是同步问题，也不是壁纸拟合引起的。原因没查。
+- **锁屏闪屏**：d35–d38 在 195 s 的静止锁屏上用帧差检测，突变帧 1–3 个，开不开 `mali-sched-wait=2` 没有差别，没有复现，不能说修好了。
+- **墙纸预览花屏**：基线 `g4` 一次 0.21，之后同配置的 `s0` 是 0.00，`mali-sched-wait=1` 两次 0.00；时有时无，A/B 样本不够。
+- 切 App 时 App Switcher 卡片用的 `sceneID:*` 快照 PNG 一直是 0 字节（SpringBoard 里单独做 PNG 编码是好的，原因没查）。
+- 没有量手势帧率（`mali-sched-wait=2` 把 backboardd 的「已调度」推迟到完成，理论上会少一点流水线）；没跑 600 s 的浸泡；EVB10 没跑；鼠标滚轮没查。
+- 另外未提交的实验（`package/Mali` 的 tiler OOM 应答和 `mali-sync-submit`）没有证据支持：所有日志里没有一行 tiler OOM 请求，不进这次提交。
+
+### 4. 复现
+
+```
+cd UniXNU-orangepi5 && python3 scripts/gen-opi5-touch-script.py home1 safari3 safari2 safari1 wp wp0 apps first2 first3 snap apps2 lockpress   # 触摸脚本（git 忽略），重编内核
+# 每次启动重新删旧快照，五个 App 依次首次打开（opi5-touch-id=10），看串口里的 `png  {DEFAULT GROUP}/…: 1920x1080 mean … top24 …`（mali-fs-list=1）
+EXTRA_KERNEL_ARGS="opi5-touch-script=75 opi5-touch-id=10 mali-fs-list=1 mali-snapshots=redo mali-sched-wait=2"
+```
